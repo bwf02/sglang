@@ -669,6 +669,12 @@ class Qwen3ForCausalLM(nn.Module):
                 else:
                     logger.warning(f"Parameter {name} not found in params_dict")
 
+        from sglang.srt.layers.moe.moe_runner.sparse_gemm import (
+            attach_sparse_gemm_dense_mlp_weights,
+        )
+
+        attach_sparse_gemm_dense_mlp_weights(self.model.layers)
+
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
 

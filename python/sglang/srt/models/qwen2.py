@@ -90,6 +90,12 @@ class Qwen2MLP(nn.Module):
                 "Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
+        self.sparse_gate_up_weight = None
+        self.sparse_down_weight = None
+
+    def set_sparse_gemm_weights(self, gate_up_weight, down_weight) -> None:
+        self.sparse_gate_up_weight = gate_up_weight
+        self.sparse_down_weight = down_weight
 
     def forward(
         self,
@@ -98,6 +104,25 @@ class Qwen2MLP(nn.Module):
     ) -> torch.Tensor:
         if get_server_args().rl_on_policy_target is not None:
             x = x.bfloat16()
+
+        if (
+            self.sparse_gate_up_weight is not None
+            and self.sparse_down_weight is not None
+        ):
+            from sglang.srt.distributed import (
+                get_tensor_model_parallel_world_size,
+                tensor_model_parallel_all_reduce,
+            )
+            from sglang.srt.layers.moe.moe_runner.sparse_gemm import (
+                dense_hybrid_sparse_gemm,
+            )
+
+            gate_up = dense_hybrid_sparse_gemm(x, self.sparse_gate_up_weight)
+            x = self.act_fn(gate_up)
+            x = dense_hybrid_sparse_gemm(x, self.sparse_down_weight)
+            if get_tensor_model_parallel_world_size() > 1:
+                x = tensor_model_parallel_all_reduce(x)
+            return x
 
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
@@ -637,6 +662,12 @@ class Qwen2ForCausalLM(nn.Module):
                     weight_loader(param, loaded_weight)
                 else:
                     logger.warning(f"Parameter {name} not found in params_dict")
+
+        from sglang.srt.layers.moe.moe_runner.sparse_gemm import (
+            attach_sparse_gemm_dense_mlp_weights,
+        )
+
+        attach_sparse_gemm_dense_mlp_weights(self.model.layers)
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight

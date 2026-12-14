@@ -26,6 +26,7 @@ from sglang.srt.layers.moe.utils import MoeRunnerBackend
 
 
 _SPARSE_GEMM_MOE_PATH_ENV = "SGLANG_SPARSE_GEMM_MOE_PATH"
+_SPARSE_GEMM_PATH_ENV = "SGLANG_SPARSE_GEMM_PATH"
 _SPARSE_GEMM_KERNEL_ENV = "SGLANG_SPARSE_GEMM_KERNEL"
 _SPARSE_GEMM_LAYOUT_ENV = "SGLANG_SPARSE_GEMM_LAYOUT"
 _SPARSE_GEMM_M_ALIGNMENT_ENV = "SGLANG_SPARSE_GEMM_M_ALIGNMENT"
@@ -182,19 +183,52 @@ class SparseGemmRunnerCore(MoeRunnerCore):
         return MoeRunnerBackend.SPARSE_GEMM
 
 
+def _get_sparse_gemm_manifest_root() -> Optional[str]:
+    return os.environ.get(_SPARSE_GEMM_PATH_ENV) or os.environ.get(
+        _SPARSE_GEMM_MOE_PATH_ENV
+    )
+
+
+def dense_hybrid_sparse_gemm(
+    activation: torch.Tensor,
+    packed_weight: object,
+) -> torch.Tensor:
+    """Unified 2D/3D Dense HiBNM GEMM entrypoint (auto-dispatches SM8x cp.async vs SM90 WGMMA)."""
+    kernel = os.environ.get(_SPARSE_GEMM_KERNEL_ENV, "auto")
+    orig_shape = activation.shape
+    a_2d = activation.reshape(-1, orig_shape[-1]).contiguous()
+    if kernel in ("auto", "wgmma_tma", "ampere_cp_async"):
+        from sparse_gemm.hybrid_sparse import hybrid_block_sparse_gemm
+
+        out_2d = hybrid_block_sparse_gemm(a_2d, packed_weight)
+    elif kernel == "naive":
+        from sparse_gemm.hybrid_sparse import hybrid_block_sparse_gemm_naive
+
+        out_2d = hybrid_block_sparse_gemm_naive(a_2d, packed_weight)
+    elif kernel == "ref":
+        from sparse_gemm.hybrid_sparse import hybrid_block_sparse_gemm_ref
+
+        out_2d = hybrid_block_sparse_gemm_ref(a_2d, packed_weight)
+    else:
+        raise ValueError(
+            f"{_SPARSE_GEMM_KERNEL_ENV} must be one of 'auto', 'wgmma_tma', 'naive', or 'ref'"
+        )
+    if activation.dim() == 2:
+        return out_2d
+    return out_2d.reshape(*orig_shape[:-1], out_2d.shape[-1])
+
+
 def _grouped_masked_gemm(
     activation: torch.Tensor,
     packed_weight: object,
     masked_m: torch.Tensor,
     expected_m: Optional[int],
 ) -> torch.Tensor:
-    kernel = os.environ.get(_SPARSE_GEMM_KERNEL_ENV, "wgmma_tma")
-    if kernel == "wgmma_tma":
-        from sparse_gemm.hybrid_sparse import (
-            hybrid_block_sparse_grouped_masked_wgmma_tma,
-        )
+    kernel = os.environ.get(_SPARSE_GEMM_KERNEL_ENV, "auto")
+    if kernel in ("auto", "wgmma_tma", "ampere_cp_async"):
+        from sparse_gemm.hybrid_sparse import hybrid_block_sparse_grouped_masked
 
-        return hybrid_block_sparse_grouped_masked_wgmma_tma(
+        return hybrid_block_sparse_grouped_masked(
             activation, packed_weight, masked_m, expected_m=expected_m
         )
     if kernel == "naive":
@@ -208,7 +242,7 @@ def _grouped_masked_gemm(
 
         return hybrid_block_sparse_grouped_masked_ref(activation, packed_weight, masked_m)
     raise ValueError(
-        f"{_SPARSE_GEMM_KERNEL_ENV} must be one of 'wgmma_tma', 'naive', or 'ref'"
+        f"{_SPARSE_GEMM_KERNEL_ENV} must be one of 'auto', 'wgmma_tma', 'naive', or 'ref'"
     )
 
 
@@ -219,13 +253,11 @@ def _grouped_contiguous_gemm(
     m_alignment: int,
     active_tail_block: int = -1,
 ) -> torch.Tensor:
-    kernel = os.environ.get(_SPARSE_GEMM_KERNEL_ENV, "wgmma_tma")
-    if kernel == "wgmma_tma":
-        from sparse_gemm.hybrid_sparse import (
-            hybrid_block_sparse_grouped_contiguous_wgmma_tma,
-        )
+    kernel = os.environ.get(_SPARSE_GEMM_KERNEL_ENV, "auto")
+    if kernel in ("auto", "wgmma_tma", "ampere_cp_async"):
+        from sparse_gemm.hybrid_sparse import hybrid_block_sparse_grouped_contiguous
 
-        return hybrid_block_sparse_grouped_contiguous_wgmma_tma(
+        return hybrid_block_sparse_grouped_contiguous(
             activation,
             packed_weight,
             grouped_layout,
@@ -245,7 +277,7 @@ def _grouped_contiguous_gemm(
             activation, packed_weight, grouped_layout, m_alignment
         )
     raise ValueError(
-        f"{_SPARSE_GEMM_KERNEL_ENV} must be one of 'wgmma_tma', 'naive', or 'ref'"
+        f"{_SPARSE_GEMM_KERNEL_ENV} must be one of 'auto', 'wgmma_tma', 'naive', or 'ref'"
     )
 
 
@@ -336,6 +368,89 @@ def load_sparse_gemm_shared_weight(
             tp_size=tp_size,
         )
     raise KeyError(f"{logical_name} not found in {manifest_path}")
+
+
+def load_sparse_gemm_dense_mlp_weight(
+    *,
+    layer_id: int,
+    projection: str,
+    device: torch.device,
+    tp_rank: int = 0,
+    tp_size: int = 1,
+) -> Optional[object]:
+    """Load an exported 2D Dense MLP HiBNM weight if present in manifest, else None."""
+    manifest_root = _get_sparse_gemm_manifest_root()
+    if not manifest_root:
+        return None
+    if projection not in ("gate_up_proj", "down_proj"):
+        raise ValueError(f"unsupported dense MLP projection: {projection}")
+    manifest_path = Path(manifest_root)
+    if manifest_path.is_dir():
+        manifest_path = manifest_path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    logical_name = f"model.layers.{layer_id}.mlp.{projection}.weight"
+    for entry in manifest.get("weights", []):
+        if entry["logical_name"] != logical_name:
+            continue
+        payload = torch.load(
+            manifest_path.parent / entry["file"],
+            map_location="cpu",
+            weights_only=True,
+        )
+        return _payload_to_sparse_shared_weight(
+            payload,
+            device,
+            projection=projection,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+        )
+    return None
+
+
+def attach_sparse_gemm_dense_mlp_weights(layers: object) -> int:
+    """Attach exported HiBNM Dense MLP weights to supported decoder layers when configured."""
+    manifest_root = _get_sparse_gemm_manifest_root()
+    if not manifest_root:
+        return 0
+    from sglang.srt.distributed import (
+        get_tensor_model_parallel_rank,
+        get_tensor_model_parallel_world_size,
+    )
+
+    tp_rank = get_tensor_model_parallel_rank()
+    tp_size = get_tensor_model_parallel_world_size()
+    attached = 0
+    for layer_id, layer in enumerate(layers):
+        mlp = getattr(layer, "mlp", None)
+        if mlp is None or not hasattr(mlp, "set_sparse_gemm_weights"):
+            continue
+        device = mlp.gate_up_proj.weight.device
+        gate_up_weight = load_sparse_gemm_dense_mlp_weight(
+            layer_id=layer_id,
+            projection="gate_up_proj",
+            device=device,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+        )
+        down_weight = load_sparse_gemm_dense_mlp_weight(
+            layer_id=layer_id,
+            projection="down_proj",
+            device=device,
+            tp_rank=tp_rank,
+            tp_size=tp_size,
+        )
+        if gate_up_weight is not None and down_weight is not None:
+            mlp.set_sparse_gemm_weights(gate_up_weight, down_weight)
+            if os.environ.get("SGLANG_SPARSE_GEMM_KEEP_DENSE", "0") != "1":
+                for proj_name in ("gate_up_proj", "down_proj"):
+                    proj = getattr(mlp, proj_name, None)
+                    w = getattr(proj, "weight", None)
+                    if isinstance(w, torch.nn.Parameter) and w.numel() > 0:
+                        w.data = torch.empty(0, device=w.device, dtype=w.dtype)
+            attached += 1
+    if attached > 0:
+        torch.cuda.empty_cache()
+    return attached
 
 
 def _payload_to_sparse_shared_weight(

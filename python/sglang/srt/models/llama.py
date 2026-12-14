@@ -107,6 +107,13 @@ class LlamaMLP(nn.Module):
                 "Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
+        self.reduce_results = reduce_results
+        self.sparse_gate_up_weight = None
+        self.sparse_down_weight = None
+
+    def set_sparse_gemm_weights(self, gate_up_weight, down_weight) -> None:
+        self.sparse_gate_up_weight = gate_up_weight
+        self.sparse_down_weight = down_weight
 
     def forward(
         self,
@@ -114,6 +121,29 @@ class LlamaMLP(nn.Module):
         forward_batch=None,
         use_reduce_scatter: bool = False,
     ):
+        if (
+            self.sparse_gate_up_weight is not None
+            and self.sparse_down_weight is not None
+        ):
+            from sglang.srt.distributed import (
+                get_tensor_model_parallel_world_size,
+                tensor_model_parallel_all_reduce,
+            )
+            from sglang.srt.layers.moe.moe_runner.sparse_gemm import (
+                dense_hybrid_sparse_gemm,
+            )
+
+            gate_up = dense_hybrid_sparse_gemm(x, self.sparse_gate_up_weight)
+            x = self.act_fn(gate_up)
+            x = dense_hybrid_sparse_gemm(x, self.sparse_down_weight)
+            if (
+                self.reduce_results
+                and not use_reduce_scatter
+                and get_tensor_model_parallel_world_size() > 1
+            ):
+                x = tensor_model_parallel_all_reduce(x)
+            return x
+
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(
@@ -698,6 +728,12 @@ class LlamaForCausalLM(nn.Module):
                     weight_loader(param, loaded_weight)
                 else:
                     logger.warning(f"Parameter {name} not found in params_dict")
+
+        from sglang.srt.layers.moe.moe_runner.sparse_gemm import (
+            attach_sparse_gemm_dense_mlp_weights,
+        )
+
+        attach_sparse_gemm_dense_mlp_weights(self.model.layers)
 
     def get_weights_by_name(
         self, name: str, truncate_size: int = 100, tp_size: int = 1
