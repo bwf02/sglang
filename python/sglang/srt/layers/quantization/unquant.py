@@ -1,4 +1,5 @@
 from __future__ import annotations
+import os
 
 import logging
 from enum import Enum
@@ -183,11 +184,20 @@ class UnquantizedLinearMethod(LinearMethodBase):
         if _is_cpu and _is_cpu_amx_available:
             _amx_process_weight_after_loading(layer, ["weight"])
         prefix = getattr(layer, "prefix", "").split(".")
-        if (
-            get_bool_env_var("SGLANG_SLIDESPARSE_BASELINE")
-            and prefix[-1] in ("gate_up_proj", "down_proj")
-            and any(part in ("shared_expert", "shared_experts") for part in prefix)
-        ):
+        def _is_slidesparse_target(pfx):
+            if pfx[-1] not in ("gate_up_proj", "down_proj"):
+                return False
+            if any(part in ("shared_expert", "shared_experts") for part in pfx):
+                return True
+            if "mlp" in pfx and "experts" not in pfx:
+                max_lid = int(os.environ.get("SGLANG_SLIDESPARSE_MAX_LAYER_ID", "999999"))
+                for i, part in enumerate(pfx):
+                    if part == "layers" and i + 1 < len(pfx) and pfx[i + 1].isdigit():
+                        return int(pfx[i + 1]) <= max_lid
+                return True
+            return False
+
+        if get_bool_env_var("SGLANG_SLIDESPARSE_BASELINE") and _is_slidesparse_target(prefix):
             from baselines.moe_batch.slidesparse_moe import SlideSparseProjection
 
             self.slidesparse_projection = SlideSparseProjection(

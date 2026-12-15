@@ -724,7 +724,15 @@ def pre_permute_standard_to_sparse_gemm(
     if use_contiguous:
         if output_dtype != torch.bfloat16:
             raise TypeError("SparseGEMM contiguous layout currently supports BF16 only")
-        m_alignment = int(os.environ.get(_SPARSE_GEMM_M_ALIGNMENT_ENV, "128"))
+        _ma_env = os.environ.get(_SPARSE_GEMM_M_ALIGNMENT_ENV, "auto")
+        if _ma_env == "auto":
+            if torch.cuda.get_device_capability(hidden_states_device) == (8, 0):
+                _avg_m = topk_ids.numel() // max(1, runner_config.num_local_experts)
+                m_alignment = 256 if _avg_m >= 768 else 64
+            else:
+                m_alignment = 128
+        else:
+            m_alignment = int(_ma_env)
         if m_alignment <= 0 or m_alignment % 64 != 0:
             raise ValueError(
                 f"{_SPARSE_GEMM_M_ALIGNMENT_ENV} must be positive and divisible by 64"

@@ -313,13 +313,13 @@ class DeepseekV2MLP(nn.Module):
             and x.shape[0] >= sparse_min_m
         ):
             from sparse_gemm.hybrid_sparse import (
-                hybrid_block_sparse_gemm_wgmma_tuned,
+                hybrid_block_sparse_gemm,
             )
 
-            gate_up = hybrid_block_sparse_gemm_wgmma_tuned(
+            gate_up = hybrid_block_sparse_gemm(
                 x, self.sparse_gate_up_weight
             )
-            return hybrid_block_sparse_gemm_wgmma_tuned(
+            return hybrid_block_sparse_gemm(
                 self.act_fn(gate_up), self.sparse_down_weight
             )
 
