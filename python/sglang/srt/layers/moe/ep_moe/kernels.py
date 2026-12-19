@@ -1313,6 +1313,37 @@ def fill_gateup_input_triton_kernel(
                     tl.store(scale_dst_ptr + offset, in_scale, mask=mask)
 
 
+@triton.jit
+def _fused_masked_preprocess_bf16_triton_kernel(
+    hidden_ptr,
+    topk_ids_ptr,
+    masked_m_ptr,
+    src2dst_ptr,
+    out_ptr,
+    m_max: tl.constexpr,
+    top_k: tl.constexpr,
+    num_local_experts: tl.constexpr,
+    hidden_dim: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    tok = pid // top_k
+    e = tl.load(topk_ids_ptr + pid)
+    if e < 0 or e >= num_local_experts:
+        tl.store(src2dst_ptr + pid, -1)
+        return
+    slot = tl.atomic_add(masked_m_ptr + e, 1)
+    dst = e * m_max + slot
+    tl.store(src2dst_ptr + pid, dst)
+    src_base = hidden_ptr + tok * hidden_dim
+    dst_base = out_ptr + dst * hidden_dim
+    for off in range(0, hidden_dim, BLOCK_K):
+        cols = off + tl.arange(0, BLOCK_K)
+        mask = cols < hidden_dim
+        vals = tl.load(src_base + cols, mask=mask)
+        tl.store(dst_base + cols, vals, mask=mask)
+
+
 def moe_ep_deepgemm_preprocess(
     topk_ids: torch.Tensor,
     num_local_experts: int,
@@ -1327,6 +1358,42 @@ def moe_ep_deepgemm_preprocess(
         if topk_ids.ndim != 2:
             raise ValueError("topk_ids must be 2D when top_k is not configured")
         top_k = topk_ids.shape[1]
+
+    if m_alignment <= 0 or m_alignment % 32 != 0:
+        raise ValueError("m_alignment must be positive and divisible by 32")
+
+    # Fast 1-kernel fused path for BF16 decode (eliminates torch.sort + 4 Triton launches)
+    if output_dtype == torch.bfloat16 and not batched_capacity:
+        hs = hidden_states.contiguous()
+        tids = topk_ids.reshape(-1).contiguous()
+        bs, hidden_dim = hs.shape
+        if m_alignment == 256:
+            m_max = (bs // 256 + 1) * 256
+        else:
+            m_max = ((bs + m_alignment - 1) // m_alignment) * m_alignment
+        expected_m = (tids.numel() - 1) // num_local_experts + 1
+        masked_m = torch.zeros(num_local_experts, device=tids.device, dtype=torch.int32)
+        src2dst = torch.empty(tids.numel(), device=tids.device, dtype=torch.int32)
+        gateup_input = torch.empty(
+            (num_local_experts, m_max, hidden_dim),
+            device=hs.device,
+            dtype=torch.bfloat16,
+        )
+        _fused_masked_preprocess_bf16_triton_kernel[(tids.numel(),)](
+            hs,
+            tids,
+            masked_m,
+            src2dst,
+            gateup_input,
+            m_max=m_max,
+            top_k=top_k,
+            num_local_experts=num_local_experts,
+            hidden_dim=hidden_dim,
+            BLOCK_K=1024,
+            num_warps=4,
+        )
+        return masked_m, expected_m, src2dst, gateup_input, None
+
     reorder_topk_ids, reorder_ids = torch.sort(topk_ids.view(-1), stable=True)
     seg_indptr = torch.zeros(
         num_local_experts + 1, device=topk_ids.device, dtype=torch.int64
