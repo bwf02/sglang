@@ -748,7 +748,7 @@ def pre_permute_standard_to_sparse_gemm(
         if _ma_env == "auto":
             if torch.cuda.get_device_capability(hidden_states_device) == (8, 0):
                 _avg_m = topk_ids.numel() // max(1, runner_config.num_local_experts)
-                m_alignment = 256 if _avg_m >= 500 else 64
+                m_alignment = 256 if _avg_m >= 500 else (128 if _avg_m >= 160 else 64)
             else:
                 m_alignment = 128
         else:
@@ -773,7 +773,10 @@ def pre_permute_standard_to_sparse_gemm(
         use_masked_gemm = False
     else:
         _is_sm80 = torch.cuda.get_device_capability(hidden_states_device) == (8, 0)
-        _default_masked_align = "32" if (_is_sm80 and topk_ids.numel() <= 256) else "64"
+        _avg_m_decode = topk_ids.numel() // max(1, runner_config.num_local_experts)
+        _default_masked_align = (
+            "32" if (_is_sm80 and (topk_ids.numel() <= 256 or _avg_m_decode <= 16)) else "64"
+        )
         masked_m_alignment = int(
             os.environ.get(_SPARSE_GEMM_MASKED_M_ALIGNMENT_ENV, _default_masked_align)
         )
