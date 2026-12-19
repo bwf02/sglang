@@ -659,10 +659,34 @@ def _silu_and_mul_padded_kernel(
     tl.store(output_ptr + output_offsets, result, mask=output_valid)
 
 
+@triton.jit
+def _silu_and_mul_active_rows_kernel(
+    input_ptr,
+    output_ptr,
+    src2dst_ptr,
+    size_n: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row = tl.load(src2dst_ptr + pid)
+    if row < 0:
+        return
+    in_row = input_ptr + row * (size_n * 2)
+    out_row = output_ptr + row * size_n
+    for off in range(0, size_n, BLOCK_N):
+        cols = off + tl.arange(0, BLOCK_N)
+        mask = cols < size_n
+        gate = tl.load(in_row + cols, mask=mask, other=0.0).to(tl.float32)
+        up = tl.load(in_row + size_n + cols, mask=mask, other=0.0).to(tl.float32)
+        res = (up * gate / (1.0 + tl.exp(-gate))).to(output_ptr.dtype.element_ty)
+        tl.store(out_row + cols, res, mask=mask)
+
+
 def silu_and_mul_padded_fwd(
     input: torch.Tensor,
     padded_n: int,
     left_padding: int,
+    src2dst: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     assert input.is_contiguous() and input.dtype == torch.bfloat16
     assert input.dim() == 2 and input.shape[-1] % 2 == 0
@@ -671,6 +695,16 @@ def silu_and_mul_padded_fwd(
     output = torch.empty(
         (input.shape[0], padded_n), device=input.device, dtype=input.dtype
     )
+    if src2dst is not None and padded_n == size_n and left_padding == 0:
+        _silu_and_mul_active_rows_kernel[(src2dst.numel(),)](
+            input,
+            output,
+            src2dst,
+            size_n=size_n,
+            BLOCK_N=1024,
+            num_warps=4,
+        )
+        return output
     block_size = 1024
     _silu_and_mul_padded_kernel[(triton.cdiv(output.numel(), block_size),)](
         input,

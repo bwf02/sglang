@@ -89,7 +89,9 @@ class SparseGemmRunnerCore(MoeRunnerCore):
                 raise TypeError(
                     "SparseGEMM contiguous path expects SparseGemmRunnerInput"
                 )
-            hidden_states = self._run_contiguous_bf16_gemm(runner_input, quant_info)
+            hidden_states = self._run_contiguous_bf16_gemm(
+                runner_input, quant_info, src2dst=running_state.get("src2dst")
+            )
         return DeepGemmRunnerOutput(hidden_states=hidden_states)
 
     def _run_masked_bf16_gemm(
@@ -138,6 +140,7 @@ class SparseGemmRunnerCore(MoeRunnerCore):
         self,
         runner_input: SparseGemmRunnerInput,
         quant_info: SparseGemmMoeQuantInfo,
+        src2dst: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         hidden_states = runner_input.hidden_states
         grouped_layout = runner_input.grouped_layout
@@ -162,6 +165,7 @@ class SparseGemmRunnerCore(MoeRunnerCore):
             gateup_output,
             quant_info.down_weight.original_shape[-1],
             left,
+            src2dst=src2dst,
         )
         del gateup_output
 
