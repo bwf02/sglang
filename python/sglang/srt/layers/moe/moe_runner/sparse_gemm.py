@@ -748,7 +748,7 @@ def pre_permute_standard_to_sparse_gemm(
         if _ma_env == "auto":
             if torch.cuda.get_device_capability(hidden_states_device) == (8, 0):
                 _avg_m = topk_ids.numel() // max(1, runner_config.num_local_experts)
-                m_alignment = 256 if _avg_m >= 768 else 64
+                m_alignment = 256 if _avg_m >= 500 else 64
             else:
                 m_alignment = 128
         else:
@@ -772,13 +772,16 @@ def pre_permute_standard_to_sparse_gemm(
         expected_m = None
         use_masked_gemm = False
     else:
+        _is_sm80 = torch.cuda.get_device_capability(hidden_states_device) == (8, 0)
+        _default_masked_align = "32" if (_is_sm80 and topk_ids.numel() <= 256) else "64"
         masked_m_alignment = int(
-            os.environ.get(_SPARSE_GEMM_MASKED_M_ALIGNMENT_ENV, "64")
+            os.environ.get(_SPARSE_GEMM_MASKED_M_ALIGNMENT_ENV, _default_masked_align)
         )
-        if masked_m_alignment <= 0 or masked_m_alignment % 64 != 0:
+        _min_align = 32 if _is_sm80 else 64
+        if masked_m_alignment <= 0 or masked_m_alignment % _min_align != 0:
             raise ValueError(
                 f"{_SPARSE_GEMM_MASKED_M_ALIGNMENT_ENV} must be positive and "
-                "divisible by 64"
+                f"divisible by {_min_align}"
             )
         masked_m, expected_m, src2dst, packed_hidden_states, hidden_states_scale = (
             moe_ep_deepgemm_preprocess(
