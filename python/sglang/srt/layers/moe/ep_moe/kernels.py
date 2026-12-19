@@ -1341,8 +1341,8 @@ def moe_ep_deepgemm_preprocess(
     grid = lambda meta: (triton.cdiv(topk_ids.numel(), meta["BLOCK_SIZE"]),)
     compute_masked_m_triton_kernel[(num_local_experts,)](seg_indptr, masked_m)
 
-    if m_alignment <= 0 or m_alignment % 64 != 0:
-        raise ValueError("m_alignment must be positive and divisible by 64")
+    if m_alignment <= 0 or m_alignment % 32 != 0:
+        raise ValueError("m_alignment must be positive and divisible by 32")
     # For masked grouped GEMM, per-expert capacity must be block-M aligned.
     # Keep DeepGEMM's historical 256-row overpadding by default; SparseGEMM
     # passes 64/128 explicitly to hit its small-M grouped kernels during decode.
