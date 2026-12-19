@@ -450,6 +450,26 @@ def attach_sparse_gemm_dense_mlp_weights(layers: object) -> int:
             attached += 1
     if attached > 0:
         torch.cuda.empty_cache()
+        # Eagerly warm up all Dense 2D HiBNM kernel buckets & static counters before CUDA graph capture.
+        first_gu, first_dn = None, None
+        for layer in layers:
+            mlp = getattr(layer, "mlp", None)
+            if mlp is not None and getattr(mlp, "sparse_gate_up_weight", None) is not None:
+                first_gu = mlp.sparse_gate_up_weight
+                first_dn = mlp.sparse_down_weight
+                break
+        if first_gu is not None and first_dn is not None:
+            dev = first_gu.dense_values.device
+            k_gu = first_gu.original_shape[1]
+            k_dn = first_dn.original_shape[1]
+            with torch.no_grad():
+                for m_warm in (1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048):
+                    x_gu = torch.empty((m_warm, k_gu), device=dev, dtype=torch.bfloat16)
+                    _ = dense_hybrid_sparse_gemm(x_gu, first_gu)
+                    x_dn = torch.empty((m_warm, k_dn), device=dev, dtype=torch.bfloat16)
+                    _ = dense_hybrid_sparse_gemm(x_dn, first_dn)
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
     return attached
 
 
