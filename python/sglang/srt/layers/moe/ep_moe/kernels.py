@@ -686,7 +686,7 @@ def silu_and_mul_padded_fwd(
     input: torch.Tensor,
     padded_n: int,
     left_padding: int,
-    src2dst: Optional[torch.Tensor] = None,
+    src2dst: torch.Tensor | None = None,
 ) -> torch.Tensor:
     assert input.is_contiguous() and input.dtype == torch.bfloat16
     assert input.dim() == 2 and input.shape[-1] % 2 == 0
