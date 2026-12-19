@@ -548,6 +548,36 @@ def silu_and_mul_masked_fwd(
     return output
 
 
+@triton.jit
+def _silu_and_mul_masked_fast_kernel(
+    input_ptr,
+    stride_e_in,
+    stride_m_in,
+    output_ptr,
+    stride_e_out,
+    stride_m_out,
+    masked_m_ptr,
+    size_n: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    expert_id = tl.program_id(1)
+    m_cnt = tl.load(masked_m_ptr + expert_id)
+    if m_cnt <= 0:
+        return
+    cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask = cols < size_n
+    in_base = input_ptr + expert_id * stride_e_in
+    out_base = output_ptr + expert_id * stride_e_out
+    for row in range(0, m_cnt):
+        in_row = in_base + row * stride_m_in
+        out_row = out_base + row * stride_m_out
+        gate = tl.load(in_row + cols, mask=mask, other=0.0).to(tl.float32)
+        up = tl.load(in_row + size_n + cols, mask=mask, other=0.0).to(tl.float32)
+        res = (up * gate / (1.0 + tl.exp(-gate))).to(output_ptr.dtype.element_ty)
+        tl.store(out_row + cols, res, mask=mask)
+
+
 def silu_and_mul_masked_padded_fwd(
     input: torch.Tensor,
     masked_m: torch.Tensor,
@@ -555,12 +585,35 @@ def silu_and_mul_masked_padded_fwd(
     left_padding: int,
 ) -> torch.Tensor:
     size_n = input.shape[-1] // 2
+    expert_num = len(masked_m)
+    # Fast path: no column padding needed -> skip torch.zeros memset & launch compact (N/256, E) grid
+    if padded_n == size_n and left_padding == 0 and input.is_contiguous():
+        output = torch.empty(
+            (*input.shape[:-1], padded_n),
+            device=input.device,
+            dtype=input.dtype,
+        )
+        block_n = 256
+        grid = (triton.cdiv(size_n, block_n), expert_num)
+        _silu_and_mul_masked_fast_kernel[grid](
+            input,
+            input.stride(0),
+            input.stride(1),
+            output,
+            output.stride(0),
+            output.stride(1),
+            masked_m,
+            size_n=size_n,
+            BLOCK_N=block_n,
+            num_warps=4,
+        )
+        return output
+
     output = torch.zeros(
         (*input.shape[:-1], padded_n),
         device=input.device,
         dtype=input.dtype,
     )
-    expert_num = len(masked_m)
     block_num_per_expert = 64 if expert_num < 4 else 32
     block_n = 128
     grid = (triton.cdiv(size_n, block_n), block_num_per_expert, expert_num)
